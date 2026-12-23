@@ -188,3 +188,7 @@ the error-envelope behavior on daemon rejections), and the
 `pare-mitm-daemon` launcher (idempotent `up`, bind-split command
 construction). No live device or running `mitmweb` process is required —
 the daemon-side tests exercise a real `ControlServer` fixture directly.
+
+## License
+
+MIT. See [`LICENSE`](LICENSE).
