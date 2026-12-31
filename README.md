@@ -1,25 +1,44 @@
 # pare-mitm-mcp
 
 HTTPS-traffic MCP worker for PARE. Wraps an operator-launched `mitmweb`
-daemon and gives the agent four read-only tools over the captured flows —
-no direct access to the proxy process, no ability to modify or replay
-traffic in this version. All tools are risk tier `low`.
+daemon and gives the agent tools to read captured flows, block or modify
+traffic with rules, and replay or forge requests. Reading is risk tier `low`.
+Anything that adds a rule or sends traffic is `high` or `critical`, and PARE
+asks the operator first.
 
 ## Tools
 
-| Tool | What it does |
-|------|-------------|
-| `list_flows` | Lists captured HTTPS flows as summary rows (`id, ts, kind, method, host, path, scheme, status, content_type, resp_size, error`). Filterable by `host`, `method`, `status`, `since` (unix ts), `limit`. `kind="error"` rows (failed TLS/connection attempts, e.g. cert pinning) are surfaced, not hidden. |
-| `get_flow` | Full detail for one flow id: request line + headers + body, response headers + body. JSON bodies are pretty-printed; binary bodies are summarised as `<binary N bytes>`. |
-| `search_flows` | Regex/substring search across a scope (`url`, `headers`, `req-body`, `resp-body`, `all`); returns matching flow ids with a context snippet. Runs daemon-side. A malformed regex comes back as an error result, not an exception. |
-| `capture_health` | Is the proxy reachable? Returns `{reachable, flows, tls_errors, last_flow_ts}`. Used to disambiguate an empty capture: daemon down vs. nothing-triggered-yet vs. pinning breaking the handshake (`tls_errors > 0`). |
+| Tool | Tier | What it does |
+|------|------|-------------|
+| `list_flows` | `low` | Lists captured HTTPS flows as summary rows (`id, ts, kind, method, host, path, scheme, status, content_type, resp_size, error`). Filterable by `host`, `method`, `status`, `since` (unix ts), `limit`. `kind="error"` rows (failed TLS/connection attempts, e.g. cert pinning) are surfaced, not hidden. |
+| `get_flow` | `low` | Full detail for one flow id: request line + headers + body, response headers + body. JSON bodies are pretty-printed; binary bodies are summarised as `<binary N bytes>`. |
+| `search_flows` | `low` | Regex/substring search across a scope (`url`, `headers`, `req-body`, `resp-body`, `all`); returns matching flow ids with a context snippet. Runs daemon-side. A malformed regex comes back as an error result, not an exception. |
+| `capture_health` | `low` | Is the proxy reachable? Returns `{reachable, flows, tls_errors, last_flow_ts}`. Used to disambiguate an empty capture: daemon down vs. nothing-triggered-yet vs. pinning breaking the handshake (`tls_errors > 0`). |
+| `list_rules` | `low` | Lists the active interception rules. |
+| `add_blocking_rule` | `high` | Kills requests whose `scope` (`host`, `path`, `url`, `headers`, `req_body`) matches a regex. |
+| `add_modification_rule` | `high` | Changes matching traffic. `target` is `req_headers`, `req_body`, `resp_headers`, `resp_body` or `status`; header targets also need `header_name`. |
+| `delete_rule` | `low` | Deletes one rule by id. |
+| `clear_rules` | `low` | Deletes every rule. |
+| `replay_flow` | `high` | Sends a captured request again through the proxy. A binary body is not stored, so it is replayed without one. |
+| `inject_request` | `critical` | Sends a new request through the proxy. It is for exercising an endpoint the target app uses, not for fetching web pages. |
 
-Tools surface to the model as `mitm_*` when mounted into PARE (`mitm_list_flows`, `mitm_get_flow`, `mitm_search_flows`, `mitm_capture_health`).
+Things to know about rules:
+
+- They apply to replayed and injected requests as well as the device's traffic.
+- They live in the daemon's memory, so a restart clears them.
+- `delete_rule` and `clear_rules` are `low`, so the agent can remove your rules
+  without asking.
+- For `req_body` and `resp_body` targets, the same regex selects the flow and is
+  what gets replaced in the body. A rule scoped to `host` therefore only changes
+  a body that also contains text matching the host pattern.
+- Blocking is decided before the response exists, so a blocking rule with scope
+  `resp_body` has no useful effect.
+
+Tools surface to the model as `mitm_*` when loaded into PARE (`mitm_list_flows`, and so on).
 
 If the daemon rejects a request (e.g. `search_flows` with a malformed regex,
-or `list_flows` with a bad filter) or isn't reachable at all, `list_flows`/
-`get_flow`/`search_flows` return a clean `{"error": true, "summary": ...}`
-result instead of raising. `capture_health` handles the unreachable case
+or `list_flows` with a bad filter) or isn't reachable at all, the tools return
+a clean `{"error": true, "summary": ...}` result instead of raising. `capture_health` handles the unreachable case
 differently — it's not an error result, it's `{reachable: false, flows: 0,
 tls_errors: 0, last_flow_ts: null}`, since "daemon down" is itself the
 useful status.
@@ -27,23 +46,24 @@ useful status.
 ## Daemon model
 
 The worker is a thin MCP-side client; all capture state lives in a
-separately-launched `mitmweb` process:
+separately-launched `mitmweb` process. `pare-mitm-daemon up` runs the equivalent of:
 
 ```
-mitmweb -s daemon/addon.py \
-  --listen-host 0.0.0.0   --listen-port 8080   \   # device traffic
-  --web-host 127.0.0.1    --web-port 8081          # human UI
+mitmweb -s src/pare_mitm_mcp/daemon/addon.py \
+  --listen-host 0.0.0.0 --listen-port 8080 \
+  --web-host 127.0.0.1 --web-port 8081 \
+  --set web_open_browser=false --set web_password=<token>
 ```
 
 - **Split binds.** The proxy listener binds `0.0.0.0` so a phone/emulator on
   the LAN can reach it; the mitmweb UI and the worker's own control API bind
   `127.0.0.1` and are never exposed off-box. See the security note below —
   the proxy bind is the one that needs a firewall rule.
-- **`daemon/addon.py`** is a mitmproxy addon that hooks `response`/`error` and
-  writes a normalized flow record (or an error record, for TLS/connection
+- **`daemon/addon.py`** is a mitmproxy addon that applies the rules, hooks
+  responses, errors and failed TLS handshakes, and writes a normalized flow record (or an error record, for TLS/connection
   failures) into an in-process `FlowStore`, and starts a small stdlib
-  `ControlServer` (HTTP, localhost-only) that exposes `/health`, `/flows`,
-  `/flow/<id>`, and `/search` — the routes the worker's `DaemonClient` calls.
+  `ControlServer` (HTTP, localhost-only) that exposes the
+  flow, search, rule, inject and replay routes the worker's `DaemonClient` calls.
 - **In-memory ring buffer.** `daemon/store.py`'s `FlowStore` holds flows in a
   `deque(maxlen=PARE_MITM_MAX_FLOWS)`. Once the buffer is full, the oldest
   flow is evicted as each new one arrives — this ring-buffer cap *is* the
@@ -53,15 +73,14 @@ mitmweb -s daemon/addon.py \
 - **Lifecycle** is operator-driven via `pare-mitm-daemon`:
   - `pare-mitm-daemon up` — idempotent; launches `mitmweb` if not already
     listening, waits up to ~5s for the control API to answer, prints the
-    three ports.
+    three ports, the `mitmweb` it used, and the UI URL with its access token.
   - `pare-mitm-daemon status` — reports up/down and, if up, flow/tls-error
     counts.
   - `pare-mitm-daemon down` — v1 does not kill the process (mitmweb is
     operator-launched in its own session); it prints the `pkill` invocation
     to run manually.
-  - The PARE-side `/mitm up` / `/mitm down` / `/mitm status` commands call
-    into this same launcher; an unrecognized subcommand prints a usage
-    message rather than doing anything.
+  - In PARE, `/mitm up` and `/mitm down` run this same launcher. `/mitm status`
+    calls `capture_health` instead, so it needs the worker to be loaded.
 
 ## Security note
 
@@ -88,9 +107,10 @@ mitmweb -s daemon/addon.py \
 
 - **Never commit captures.** `.gitignore` already excludes `*.mitm`,
   `*.flows`, and `captures/` — flow captures can contain live tokens,
-  session cookies, and credentials. This worker itself keeps captures
-  in-memory only (see ring buffer, above) and writes nothing to disk on its
-  own, but don't override that by exporting a `.mitm` file into the repo.
+  session cookies, and credentials. This worker keeps captures
+  in memory only (see ring buffer, above). What it does write, under
+  `PARE_MITM_STATE_DIR`, is the UI token and `daemon.log`, which holds
+  `mitmweb`'s own output. Don't share that log without reading it, and don't override that by exporting a `.mitm` file into the repo.
 
 - **Bodies flow into PARE's context.** `get_flow` and `search_flows` return
   raw request/response bodies (JSON pretty-printed, binary summarised) to
@@ -113,34 +133,40 @@ worker talks to the daemon over the control API):
 | `PARE_MITM_PROXY_PORT` | `8080` | Port mitmproxy listens on for device traffic (bound `0.0.0.0` — see security note). |
 | `PARE_MITM_WEB_PORT` | `8081` | Port for the mitmweb human UI (bound `127.0.0.1`). |
 | `PARE_MITM_MAX_FLOWS` | `5000` | Ring-buffer retention cap — the maximum number of flows held in memory before the oldest are evicted. |
+| `PARE_MITM_MITMWEB` | unset | Path to the `mitmweb` binary, if the launcher shouldn't find it itself. A path that isn't executable is an error. |
+| `PARE_MITM_WEB_PASSWORD` | unset | Access token for the mitmweb UI. If unset, one is generated and reused across restarts. |
+| `PARE_MITM_STATE_DIR` | `~/.local/state/pare-mitm` | Where the generated token and `daemon.log` are kept. |
 
 ## Installing into PARE
 
-`pare-mitm-mcp`'s worker entry is already declared in PARE's `workers.yaml`
-under `workers.mitm`, gated behind `enable_mitm` (env `PARE_ENABLE_MITM`) so
-it isn't mounted by default. To bring it up:
+PARE's `workers.yaml` already declares this worker as `mitm:` with
+`autoload: true`, and runs it from PARE's own venv. Install the worker in two
+places:
 
 ```bash
-# from PARE's own venv
-/home/edible/Projects/PARE/.venv/bin/pip install -e ~/Projects/pare-mitm-mcp
+# 1. in this repo's own venv, with mitmproxy, to run the daemon
+python3.12 -m venv .venv
+.venv/bin/pip install -e .
 
-# then, launching PARE:
-PARE_ENABLE_MITM=1  # mounts the mitm_* tools
+# 2. in PARE's venv, without mitmproxy, to run the tools
+/path/to/PARE/.venv/bin/pip install -e . --no-deps
+```
 
-# and, from inside a PARE session, start the capture daemon:
+`--no-deps` matters: the worker never imports mitmproxy, and installing it into
+PARE's venv can downgrade packages PARE relies on. It also skips
+`pare-worker-kit`, which the worker does import, so install that in PARE's venv
+at the version pinned in [`pyproject.toml`](pyproject.toml).
+
+Then start the capture daemon from a PARE session:
+
+```
 /mitm up
 ```
 
-`/mitm status` reports daemon state even when the worker isn't mounted (it
-tells you to set `PARE_ENABLE_MITM=1` if it's off); once mounted, `/mitm
-status` calls `capture_health` through the worker.
-
-**mitmproxy is a hard dependency**, not optional — it's pinned in
-`pyproject.toml` (`mitmproxy>=11.0.0`) and installs alongside the worker.
-The `mitmweb` binary it ships must be resolvable on `PATH` in whatever
-environment runs `pare-mitm-daemon up` (the same venv `pip install -e`
-installs into), or `up` will fail with "mitmweb not found — is mitmproxy
-installed in this env?".
+The launcher looks for `mitmweb` in `PARE_MITM_MITMWEB`, next to the running
+Python, on `PATH`, and then in this repo's `.venv`. PARE's
+[mitm quickstart](https://github.com/EdibleTuber/PARE/blob/main/docs/mitm-quickstart.md)
+covers device setup end to end.
 
 ## The pinning caveat
 
@@ -181,13 +207,8 @@ Run the full suite:
 pytest
 ```
 
-37 tests cover the contract/conformance, the `FlowStore` ring buffer and
-search, the `ControlServer` HTTP routes, the mitmproxy `addon` (flow/error
-→ record mapping), the `DaemonClient`, the four tool handlers (including
-the error-envelope behavior on daemon rejections), and the
-`pare-mitm-daemon` launcher (idempotent `up`, bind-split command
-construction). No live device or running `mitmweb` process is required —
-the daemon-side tests exercise a real `ControlServer` fixture directly.
+No live device or running `mitmweb` process is required: the daemon-side
+tests exercise a real `ControlServer` directly.
 
 ## License
 
